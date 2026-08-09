@@ -1,6 +1,8 @@
 """Shared GStreamer helpers used by camera and audio backends."""
 
 import logging
+import time
+from collections.abc import Iterable
 from typing import Optional
 
 try:
@@ -16,6 +18,76 @@ gi.require_version("GstApp", "1.0")
 gi.require_version("GstPbutils", "1.0")
 
 from gi.repository import Gst, GstApp, GstPbutils  # noqa: E402
+
+GSTREAMER_STATE_CHANGE_TIMEOUT_NS = 5 * Gst.SECOND
+
+
+def set_pipelines_state_and_wait(
+    pipelines: Iterable[tuple[str, object]],
+    state: Gst.State,
+    timeout_ns: int = GSTREAMER_STATE_CHANGE_TIMEOUT_NS,
+) -> None:
+    """Set several GStreamer pipelines to *state* and verify the transition.
+
+    All state-change requests are issued before waiting, so the timeout is a
+    single bound for the whole group rather than one timeout per pipeline.
+    This matters during shutdown: camera, microphone, speaker, and per-peer
+    playback pipelines must all release their hardware before the daemon may
+    report that media is available to another process.
+
+    Args:
+        pipelines: ``(diagnostic_name, pipeline)`` pairs. Duplicate pipeline
+            objects are coalesced.
+        state: Required final GStreamer state.
+        timeout_ns: Shared deadline for all transitions, in nanoseconds.
+
+    Raises:
+        RuntimeError: If a state-change request fails, raises, times out, or
+            settles in a state other than *state*.
+
+    """
+    unique: list[tuple[str, object]] = []
+    seen: set[int] = set()
+    for name, pipeline in pipelines:
+        identity = id(pipeline)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        unique.append((name, pipeline))
+
+    errors: list[str] = []
+    waitable: list[tuple[str, object]] = []
+    for name, pipeline in unique:
+        try:
+            result = pipeline.set_state(state)  # type: ignore[attr-defined]
+        except Exception as exc:
+            errors.append(f"{name}: state request raised {exc}")
+            continue
+        if result == Gst.StateChangeReturn.FAILURE:
+            errors.append(f"{name}: state request failed")
+            continue
+        waitable.append((name, pipeline))
+
+    deadline_ns = time.monotonic_ns() + timeout_ns
+    for name, pipeline in waitable:
+        remaining_ns = max(0, deadline_ns - time.monotonic_ns())
+        try:
+            result, current, pending = pipeline.get_state(  # type: ignore[attr-defined]
+                remaining_ns
+            )
+        except Exception as exc:
+            errors.append(f"{name}: state verification raised {exc}")
+            continue
+        if result == Gst.StateChangeReturn.FAILURE:
+            errors.append(f"{name}: state transition failed")
+        elif current != state:
+            errors.append(
+                f"{name}: state is {current!s} with {pending!s} pending, "
+                f"expected {state!s}"
+            )
+
+    if errors:
+        raise RuntimeError("GStreamer state barrier failed: " + "; ".join(errors))
 
 
 def handle_default_bus_message(

@@ -127,8 +127,14 @@ class Daemon:
         """Destructor to ensure proper cleanup."""
         self.logger.debug("Cleaning up Daemon resources...")
         if self._media_server is not None:
-            self._media_server.stop()
-            self._media_server.close()
+            try:
+                self._media_server.stop()
+            except Exception:
+                self.logger.debug("Daemon media stop failed", exc_info=True)
+            try:
+                self._media_server.close()
+            except Exception:
+                self.logger.debug("Daemon media-loop cleanup failed", exc_info=True)
             self._media_server = None
 
     @property
@@ -146,8 +152,21 @@ class Daemon:
             return
 
         self.logger.info("Releasing media hardware for direct access...")
-        self._media_server.stop()
-        await self._stop_central_signaling_relay()
+        errors: list[Exception] = []
+        try:
+            self._media_server.stop()
+        except Exception as exc:
+            errors.append(exc)
+            self.logger.error("Media pipeline release failed", exc_info=True)
+        try:
+            await self._stop_central_signaling_relay()
+        except Exception as exc:
+            errors.append(exc)
+            self.logger.error("Signaling relay release failed", exc_info=True)
+        if errors:
+            raise RuntimeError(
+                "Media release barrier failed; hardware ownership was not released"
+            ) from errors[0]
         self._media_released = True
         self._status.media_released = True
         self.logger.info("Media hardware released.")
@@ -242,13 +261,10 @@ class Daemon:
 
     async def _stop_central_signaling_relay(self) -> None:
         """Stop the central signaling relay."""
-        try:
-            from reachy_mini.media.central_signaling_relay import stop_central_relay
+        from reachy_mini.media.central_signaling_relay import stop_central_relay
 
-            await stop_central_relay()
-            self.logger.info("Central signaling relay stopped")
-        except Exception as e:
-            self.logger.debug(f"Error stopping central signaling relay: {e}")
+        await stop_central_relay()
+        self.logger.info("Central signaling relay stopped")
 
     def _on_robot_slot_free(self, expect_handoff: bool) -> None:
         """Return the robot to a clean idle state when the app slot frees.
@@ -550,9 +566,19 @@ class Daemon:
                 # Stop pipeline (NULL) to release camera/audio hardware so
                 # external tools (rpicam-still, etc.) can access them.
                 # start() will rebuild the pipeline from scratch.
-                self._media_server.stop()
+                try:
+                    self._media_server.stop()
+                except Exception as e:
+                    self.logger.error(f"Error while stopping media: {e}")
+                    self._status.state = DaemonState.ERROR
+                    self._status.error = str(e)
                 # Stop the central signaling relay
-                await self._stop_central_signaling_relay()
+                try:
+                    await self._stop_central_signaling_relay()
+                except Exception as e:
+                    self.logger.error(f"Error while stopping signaling: {e}")
+                    self._status.state = DaemonState.ERROR
+                    self._status.error = str(e)
 
             if goto_sleep_on_stop:
                 try:

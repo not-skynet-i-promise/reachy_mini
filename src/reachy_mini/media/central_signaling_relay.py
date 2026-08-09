@@ -359,13 +359,23 @@ class CentralSignalingRelay:
 
         # Wake up any waiting in the thread's event loop
         if self._thread_loop and self._thread_loop.is_running():
-            self._thread_loop.call_soon_threadsafe(self._token_updated.set)
+            try:
+                self._thread_loop.call_soon_threadsafe(self._token_updated.set)
+            except RuntimeError:
+                # The loop can close between is_running() and this call. The
+                # join below remains the authoritative shutdown check.
+                logger.debug("[Central Relay] Loop closed while requesting stop")
 
         # Wait for thread to finish
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5.0)
             if self._thread.is_alive():
-                logger.warning("[Central Relay] Thread did not stop within timeout")
+                message = "Relay thread did not stop within 5 seconds"
+                logger.error(f"[Central Relay] {message}")
+                self._set_state(RelayState.ERROR, message)
+                # Preserve the thread and robot-lock ownership so a caller can
+                # retry and so status never claims a live relay is stopped.
+                raise RuntimeError(message)
 
         self._thread = None
 

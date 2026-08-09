@@ -38,7 +38,7 @@ def client():
     """
     c = GstWebRTCClient(peer_id="p", signaling_host="h", signaling_port=8443)
     yield c
-    c._loop.quit()
+    c.close()
 
 
 # ---------------------------------------------------------------------------
@@ -224,12 +224,15 @@ def test_iterate_gst_yields_ok_and_resyncs(client) -> None:
     assert it.resyncs == 1
 
 
-def test_apply_resolution_raises_while_playing(client) -> None:
-    client._pipeline_record.get_state = MagicMock(
-        return_value=MagicMock(state=Gst.State.PLAYING)
-    )
-    with pytest.raises(RuntimeError):
-        client._apply_resolution(client.camera_specs.default_resolution)
+def test_apply_resolution_raises_while_playing(client, monkeypatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            client._pipeline_record,
+            "get_state",
+            MagicMock(return_value=MagicMock(state=Gst.State.PLAYING)),
+        )
+        with pytest.raises(RuntimeError):
+            client._apply_resolution(client.camera_specs.default_resolution)
 
 
 # ---------------------------------------------------------------------------

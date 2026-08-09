@@ -54,7 +54,10 @@ from reachy_mini.media.camera_constants import (
     ReachyMiniLiteCamSpecs,
 )
 from reachy_mini.media.device_detection import get_audio_device, get_video_device
-from reachy_mini.media.gstreamer_utils import handle_default_bus_message
+from reachy_mini.media.gstreamer_utils import (
+    handle_default_bus_message,
+    set_pipelines_state_and_wait,
+)
 from reachy_mini.motion.head_wobbler import HeadWobbler, SpeechOffsets
 from reachy_mini.utils.constants import ASSETS_ROOT_PATH
 
@@ -270,6 +273,12 @@ class GstMediaServer:
         # mutation. The critical sections are tiny (a few field
         # writes) so contention is negligible.
         self._peer_states_lock = Lock()
+        # Serializes peer playback setup/cleanup with the daemon-wide media
+        # release barrier. Once ``_media_stopping`` is latched, no late
+        # consumer callback may create a new speaker pipeline behind stop().
+        self._media_lifecycle_lock = Lock()
+        self._incoming_audio_lock = Lock()
+        self._media_stopping = False
         self._incoming_audio: Dict[str, Dict[str, Any]] = {}
         self._playbin: Optional[Gst.Element] = None
         self._head_wobbler: Optional[HeadWobbler] = None
@@ -314,13 +323,23 @@ class GstMediaServer:
         loop = getattr(self, "_loop", None)
         if loop is not None:
             loop.quit()
+        thread = getattr(self, "_thread_bus_calls", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                raise RuntimeError("GStreamer media-server loop did not stop")
         bus_sender = getattr(self, "_bus_sender", None)
         if bus_sender is not None:
             bus_sender.remove_watch()
 
     def __del__(self) -> None:
         """Destructor to ensure gstreamer resources are released."""
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            logger = getattr(self, "_logger", None)
+            if logger is not None:
+                logger.debug("GstMediaServer destructor cleanup failed", exc_info=True)
 
     def _dump_latency(self) -> None:
         query = Gst.Query.new_latency()
@@ -467,6 +486,27 @@ class GstMediaServer:
                 )
 
     def _on_consumer_pad_added(
+        self,
+        webrtcbin: Gst.Element,
+        pad: Gst.Pad,
+        peer_id: str,
+    ) -> None:
+        """Serialize incoming-audio setup with the global media stop barrier."""
+        with self._incoming_audio_lock:
+            if self._media_stopping:
+                self._logger.info(
+                    "Ignoring incoming audio for %s while media is stopping",
+                    peer_id,
+                )
+                return
+            if peer_id in self._incoming_audio:
+                self._logger.warning(
+                    "Ignoring duplicate incoming-audio pad for peer %s", peer_id
+                )
+                return
+            self._setup_incoming_audio(webrtcbin, pad, peer_id)
+
+    def _setup_incoming_audio(
         self,
         webrtcbin: Gst.Element,
         pad: Gst.Pad,
@@ -641,26 +681,60 @@ class GstMediaServer:
         return True
 
     def _cleanup_incoming_audio(self, peer_id: str) -> None:
-        """Remove the incoming-audio pad probe and playback pipeline for a peer."""
-        info = self._incoming_audio.pop(peer_id, None)
-        if info is None:
-            return
+        """Remove one peer pipeline without racing the global media barrier."""
+        with self._incoming_audio_lock:
+            info = self._incoming_audio.pop(peer_id, None)
+            if info is None:
+                return
 
-        pad = info.get("pad")
-        probe_id = info.get("probe_id")
-        if pad is not None and probe_id is not None:
-            pad.remove_probe(probe_id)
+            errors: list[Exception] = []
+            pad = info.get("pad")
+            probe_id = info.get("probe_id")
+            if pad is not None and probe_id is not None:
+                try:
+                    pad.remove_probe(probe_id)
+                except Exception as exc:
+                    errors.append(exc)
 
-        playback_pipe = info.get("playback_pipeline")
-        if playback_pipe is not None:
-            playback_pipe.set_state(Gst.State.NULL)
+            playback_pipe = info.get("playback_pipeline")
+            if playback_pipe is not None:
+                try:
+                    set_pipelines_state_and_wait(
+                        [(f"incoming audio {peer_id}", playback_pipe)],
+                        Gst.State.NULL,
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+
+            if errors:
+                # Keep the authoritative handle so a later daemon-wide stop
+                # can retry instead of forgetting an incompletely torn-down
+                # peer path.
+                self._incoming_audio[peer_id] = info
+                self._logger.error(
+                    "Could not fully stop incoming audio for peer %s: %s",
+                    peer_id,
+                    "; ".join(str(error) for error in errors),
+                )
+                return
+
             # Rescue the shared echo probe so it survives for the next peer.
             if (
-                self._webrtcechoprobe is not None
+                playback_pipe is not None
+                and self._webrtcechoprobe is not None
                 and self._webrtcechoprobe.get_parent() is playback_pipe
             ):
                 playback_pipe.remove(self._webrtcechoprobe)
-        self._logger.info(f"Cleaned up incoming audio for peer {peer_id}")
+            if self._pipeline_playback is playback_pipe:
+                self._pipeline_playback = next(
+                    (
+                        entry.get("playback_pipeline")
+                        for entry in self._incoming_audio.values()
+                        if entry.get("playback_pipeline") is not None
+                    ),
+                    None,
+                )
+            self._logger.info(f"Cleaned up incoming audio for peer {peer_id}")
 
     def clear_incoming_audio(self) -> None:
         """Flush queued/rendering audio in the incoming-audio playback pipeline.
@@ -1244,21 +1318,102 @@ class GstMediaServer:
         return handle_default_bus_message(self._logger, msg, pipeline)
 
     def start(self) -> None:
+        """Serialize media acquisition against a concurrent release."""
+        with self._media_lifecycle_lock:
+            self._start_media()
+
+    def _start_media(self) -> None:
         """Rebuild the pipeline from scratch and start it.
 
         Rebuilding ensures a clean state after stop() released all hardware.
         """
         self._logger.debug("Starting WebRTC (rebuilding pipeline)")
+        with self._incoming_audio_lock:
+            self._media_stopping = False
         self._build_pipeline()
         self._pipeline_sender.set_state(Gst.State.PLAYING)
         GLib.timeout_add_seconds(5, self._dump_latency)
 
     def stop(self) -> None:
-        """Stop the pipeline and release all hardware (camera, audio)."""
+        """Serialize media release against a concurrent acquisition."""
+        with self._media_lifecycle_lock:
+            self._stop_media()
+
+    def _stop_media(self) -> None:
+        """Stop and verify every camera/audio pipeline as one bounded barrier."""
         self._logger.debug("Stopping WebRTC")
-        self._pipeline_sender.set_state(Gst.State.NULL)
+        with self._incoming_audio_lock:
+            self._media_stopping = True
+            incoming_audio = self._incoming_audio
+            self._incoming_audio = {}
+            self._pipeline_playback = None
+
+        errors: list[Exception] = []
+        for info in incoming_audio.values():
+            pad = info.get("pad")
+            probe_id = info.get("probe_id")
+            if pad is not None and probe_id is not None:
+                try:
+                    pad.remove_probe(probe_id)
+                except Exception as exc:
+                    errors.append(exc)
+
+        pipelines: list[tuple[str, object]] = [("media sender", self._pipeline_sender)]
+        pipelines.extend(
+            (
+                f"incoming audio {peer_id}",
+                info["playback_pipeline"],
+            )
+            for peer_id, info in incoming_audio.items()
+            if info.get("playback_pipeline") is not None
+        )
+        if self._playbin is not None:
+            pipelines.append(("sound playback", self._playbin))
+
+        try:
+            set_pipelines_state_and_wait(pipelines, Gst.State.NULL)
+        except Exception as exc:
+            errors.append(exc)
+
+        if errors:
+            # Retain peer handles for a retry. Re-checking already-stopped
+            # pipelines is harmless and safer than losing track of one that
+            # failed to release its device.
+            with self._incoming_audio_lock:
+                self._incoming_audio.update(incoming_audio)
+                self._pipeline_playback = next(
+                    (
+                        entry.get("playback_pipeline")
+                        for entry in self._incoming_audio.values()
+                        if entry.get("playback_pipeline") is not None
+                    ),
+                    None,
+                )
+            raise RuntimeError(
+                "GStreamer media shutdown was incomplete: "
+                + "; ".join(str(error) for error in errors)
+            ) from errors[0]
+
+        if self._webrtcechoprobe is not None:
+            parent = self._webrtcechoprobe.get_parent()
+            if parent is not None and any(
+                info.get("playback_pipeline") is parent
+                for info in incoming_audio.values()
+            ):
+                parent.remove(self._webrtcechoprobe)
+        self._playbin = None
+        if self._head_wobbler is not None:
+            self._head_wobbler.stop()
 
     def play_sound(self, sound_file: str) -> None:
+        """Play a daemon sound unless media release has already begun."""
+        with self._media_lifecycle_lock:
+            if self._media_stopping:
+                self._logger.info("Ignoring sound playback while media is released")
+                return
+            self._play_sound(sound_file)
+
+    def _play_sound(self, sound_file: str) -> None:
         """Play a sound file on the robot's speaker.
 
         Uses GStreamer's playbin element with a platform-aware audio sink.
@@ -1281,7 +1436,9 @@ class GstMediaServer:
             file_path = sound_file
 
         if self._playbin is not None:
-            self._playbin.set_state(Gst.State.NULL)
+            set_pipelines_state_and_wait(
+                [("previous sound playback", self._playbin)], Gst.State.NULL
+            )
 
         playbin = Gst.ElementFactory.make("playbin", "player")
         if not playbin:
@@ -1313,9 +1470,12 @@ class GstMediaServer:
 
         If no sound is currently playing this is a no-op.
         """
-        if self._playbin is not None:
-            self._playbin.set_state(Gst.State.NULL)
-            self._playbin = None
+        with self._media_lifecycle_lock:
+            if self._playbin is not None:
+                set_pipelines_state_and_wait(
+                    [("sound playback", self._playbin)], Gst.State.NULL
+                )
+                self._playbin = None
 
     def _build_audiosink_element(self) -> Optional[Gst.Element]:
         """Build a platform-aware audio sink GStreamer element.

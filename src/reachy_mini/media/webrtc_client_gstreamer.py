@@ -58,7 +58,7 @@ from reachy_mini.media.camera_constants import (
     CameraSpecs,
     ReachyMiniLiteCamSpecs,
 )
-from reachy_mini.media.gstreamer_utils import get_sample
+from reachy_mini.media.gstreamer_utils import get_sample, set_pipelines_state_and_wait
 
 gi.require_version("Gst", "1.0")
 gi.require_version("GstApp", "1.0")
@@ -98,9 +98,7 @@ class GstWebRTCClient(CameraBase, AudioBase):
         CameraBase.__init__(self, log_level=log_level)
         AudioBase.__init__(self, log_level=log_level)
 
-        self._loop = GLib.MainLoop()
-        self._thread_bus_calls = Thread(target=lambda: self._loop.run(), daemon=True)
-        self._thread_bus_calls.start()
+        self._start_bus_loop()
 
         self._pipeline_record = Gst.Pipeline.new("audio_recorder")
         self._bus_record = self._pipeline_record.get_bus()
@@ -146,6 +144,17 @@ class GstWebRTCClient(CameraBase, AudioBase):
         self.daemon_url: str = ""  # set by MediaManager for remote sound ops
         self._webrtcsrc.connect("deep-element-added", self._on_deep_element_added)
         self.logger.info("GstWebRTCClient initialized (bidirectional audio support)")
+
+    def _start_bus_loop(self) -> None:
+        """Start the local GLib loop used by this client's bus watch."""
+        self._loop = GLib.MainLoop()
+        loop = self._loop
+        self._thread_bus_calls = Thread(
+            target=loop.run,
+            daemon=True,
+            name="reachy-mini-webrtc-client-glib",
+        )
+        self._thread_bus_calls.start()
 
     def _apply_resolution(self, resolution: CameraResolution) -> None:
         """Raise if pipeline is playing — WebRTC cannot restart mid-stream."""
@@ -330,6 +339,8 @@ class GstWebRTCClient(CameraBase, AudioBase):
 
     def open(self) -> None:
         """Start the WebRTC pipeline (both video and audio)."""
+        if not self._thread_bus_calls.is_alive():
+            self._start_bus_loop()
         self._pipeline_record.set_state(Gst.State.PLAYING)
 
     def read(self) -> Optional[npt.NDArray[np.uint8]]:
@@ -347,9 +358,35 @@ class GstWebRTCClient(CameraBase, AudioBase):
         )
 
     def close(self) -> None:
-        """Stop the WebRTC pipeline."""
-        self._release_jpeg_encoder()
-        self._pipeline_record.set_state(Gst.State.NULL)
+        """Stop local media and join its GLib loop before returning."""
+        errors: list[str] = []
+        jpeg_pipeline = getattr(self, "_jpeg_pipeline", None)
+        pipelines: list[tuple[str, object]] = [
+            ("WebRTC client recording", self._pipeline_record)
+        ]
+        if jpeg_pipeline is not None:
+            pipelines.append(("WebRTC JPEG encoder", jpeg_pipeline))
+        try:
+            set_pipelines_state_and_wait(pipelines, Gst.State.NULL)
+        except Exception as exc:
+            errors.append(str(exc))
+        else:
+            self._jpeg_pipeline = None
+            self._jpeg_appsrc = None
+            self._jpeg_appsink = None
+            self._jpeg_resolution = None
+
+        try:
+            self._loop.quit()
+            if self._thread_bus_calls.is_alive():
+                self._thread_bus_calls.join(timeout=5.0)
+            if self._thread_bus_calls.is_alive():
+                errors.append("WebRTC client GLib loop did not stop")
+        except Exception as exc:
+            errors.append(f"WebRTC client GLib loop cleanup raised {exc}")
+
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
     def start_recording(self) -> None:
         """No-op — recording starts automatically with ``open()``."""
@@ -672,6 +709,18 @@ class GstWebRTCClient(CameraBase, AudioBase):
 
     def __del__(self) -> None:
         """Ensure GStreamer resources are released."""
-        self.cleanup()
-        self._loop.quit()
-        self._bus_record.remove_watch()
+        try:
+            self.close()
+        except Exception:
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.debug("GstWebRTCClient cleanup failed", exc_info=True)
+        try:
+            self.cleanup()
+        except Exception:
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.debug("GstWebRTCClient auxiliary cleanup failed", exc_info=True)
+        bus = getattr(self, "_bus_record", None)
+        if bus is not None:
+            bus.remove_watch()
