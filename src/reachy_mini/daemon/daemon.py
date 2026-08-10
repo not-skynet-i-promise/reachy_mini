@@ -525,7 +525,7 @@ class Daemon:
             return self._status.state
 
         try:
-            if self._status.state in (DaemonState.STOPPING, DaemonState.ERROR):
+            if self._status.state == DaemonState.STOPPING:
                 goto_sleep_on_stop = False
 
             self.logger.info("Stopping Reachy Mini daemon...")
@@ -546,14 +546,6 @@ class Daemon:
                 await self._jsonrpc_relay.aclose()
                 self._jsonrpc_relay = None
 
-            if self._media_server and not self._media_released:
-                # Stop pipeline (NULL) to release camera/audio hardware so
-                # external tools (rpicam-still, etc.) can access them.
-                # start() will rebuild the pipeline from scratch.
-                self._media_server.stop()
-                # Stop the central signaling relay
-                await self._stop_central_signaling_relay()
-
             if goto_sleep_on_stop:
                 try:
                     self.logger.info("Putting Reachy Mini to sleep...")
@@ -564,9 +556,22 @@ class Daemon:
                     self.logger.error(f"Error while putting Reachy Mini to sleep: {e}")
                     self._status.state = DaemonState.ERROR
                     self._status.error = str(e)
+                    # An upright or unknown robot must keep every owner alive
+                    # for supervised recovery instead of becoming limp because
+                    # service shutdown happened to be requested.
+                    return self._status.state
                 except KeyboardInterrupt:
                     self.logger.warning("Sleep interrupted by user.")
-                    self._status.state = DaemonState.STOPPING
+                    self._status.state = DaemonState.ERROR
+                    self._status.error = "Sleep interrupted by user"
+                    return self._status.state
+
+            if self._media_server and not self._media_released:
+                # Rest and motor disable must complete before camera/audio
+                # release. This also keeps the sleep sound available until the
+                # safe pose is complete.
+                self._media_server.stop()
+                await self._stop_central_signaling_relay()
 
             self.backend.should_stop.set()
             if self.backend_run_thread is not None:
