@@ -54,7 +54,10 @@ from reachy_mini.media.camera_constants import (
     ReachyMiniLiteCamSpecs,
 )
 from reachy_mini.media.device_detection import get_audio_device, get_video_device
-from reachy_mini.media.gstreamer_utils import handle_default_bus_message
+from reachy_mini.media.gstreamer_utils import (
+    handle_default_bus_message,
+    set_pipelines_state_and_wait,
+)
 from reachy_mini.motion.head_wobbler import HeadWobbler, SpeechOffsets
 from reachy_mini.utils.constants import ASSETS_ROOT_PATH
 
@@ -270,6 +273,14 @@ class GstMediaServer:
         # mutation. The critical sections are tiny (a few field
         # writes) so contention is negligible.
         self._peer_states_lock = Lock()
+        # Serializes peer playback setup/cleanup with media start/stop. Once
+        # stopping is latched, no late callback may create a speaker pipeline
+        # behind the release barrier.
+        self._media_lifecycle_lock = Lock()
+        self._incoming_audio_lock = Lock()
+        self._media_stopping = True
+        self._media_started = False
+        self._closed = False
         self._incoming_audio: Dict[str, Dict[str, Any]] = {}
         self._playbin: Optional[Gst.Element] = None
         self._head_wobbler: Optional[HeadWobbler] = None
@@ -278,26 +289,74 @@ class GstMediaServer:
         # reused across per-peer playback pipelines (see _on_consumer_pad_added).
         self._aec_enabled = False
         self._webrtcechoprobe: Optional[Gst.Element] = None
+        self._pipeline_sender: Optional[Gst.Pipeline] = None
+        self._bus_sender: Optional[Gst.Bus] = None
+        self._sender_ready = False
 
         self._build_pipeline()
 
     def _build_pipeline(self) -> None:
-        """Build (or rebuild) the GStreamer pipeline from scratch."""
-        self._pipeline_sender = Gst.Pipeline.new("reachymini_webrtc_sender")
-        self._bus_sender = self._pipeline_sender.get_bus()
-        self._bus_sender.add_watch(
-            GLib.PRIORITY_DEFAULT, self._on_bus_message, self._pipeline_sender
-        )
+        """Build a sender locally and publish it only when fully configured."""
+        pipeline = Gst.Pipeline.new("reachymini_webrtc_sender")
+        if pipeline is None:
+            raise RuntimeError("Failed to create the GStreamer media sender")
+        try:
+            webrtcsink = self._configure_webrtc(pipeline)
+            self._configure_video(self._cam_path, pipeline, webrtcsink)
+            self._configure_audio(pipeline, webrtcsink)
+            bus = pipeline.get_bus()
+            bus.add_watch(GLib.PRIORITY_DEFAULT, self._on_bus_message, pipeline)
+        except Exception as build_error:
+            # A partially-built pipeline may already own hardware. Do not lose
+            # the handle or publish a replacement until NULL is verified.
+            try:
+                set_pipelines_state_and_wait(
+                    [("partial media sender", pipeline)], Gst.State.NULL
+                )
+            except Exception as cleanup_error:
+                self._pipeline_sender = pipeline
+                self._sender_ready = False
+                raise RuntimeError(
+                    "Media sender construction and cleanup both failed: "
+                    f"{build_error}; {cleanup_error}"
+                ) from build_error
+            self._webrtcechoprobe = None
+            self._aec_enabled = False
+            raise
 
-        webrtcsink = self._configure_webrtc(self._pipeline_sender)
-
-        self._configure_video(self._cam_path, self._pipeline_sender, webrtcsink)
-        self._configure_audio(self._pipeline_sender, webrtcsink)
-
+        self._pipeline_sender = pipeline
+        self._bus_sender = bus
+        self._sender_ready = True
         self._logger.debug("Pipeline built")
 
+    def _remove_sender_bus_watch(self) -> None:
+        """Remove the current sender bus watch exactly once."""
+        if self._bus_sender is not None:
+            self._bus_sender.remove_watch()
+            self._bus_sender = None
+
+    def _require_sender(self) -> Gst.Pipeline:
+        """Return the tracked sender pipeline or fail without inventing state."""
+        if self._pipeline_sender is None:
+            raise RuntimeError("GStreamer media sender is not available")
+        return self._pipeline_sender
+
+    def _remove_pose_push_source(self) -> None:
+        """Disarm the pose timer on both complete and partial instances."""
+        if getattr(self, "_pose_push_source_id", None) is None:
+            return
+        pose_lock = getattr(self, "_pose_lock", None)
+        if pose_lock is None:
+            GLib.source_remove(self._pose_push_source_id)
+            self._pose_push_source_id = None
+            return
+        with pose_lock:
+            if self._pose_push_source_id is not None:
+                GLib.source_remove(self._pose_push_source_id)
+                self._pose_push_source_id = None
+
     def close(self) -> None:
-        """Release GStreamer resources (MainLoop, bus watch).
+        """Verify media release, then stop the GLib loop and bus watch.
 
         Reached from `__del__`, so it has to tolerate a half-built instance:
         `__init__` raises before any of these attributes exist when the camera
@@ -305,26 +364,63 @@ class GstMediaServer:
         bury that real error under an unraisable `AttributeError`.
         """
         self._logger.debug("Cleaning up GstMediaServer")
-        # A non-None source id implies a completed `__init__`, hence a lock.
-        if getattr(self, "_pose_push_source_id", None) is not None:
-            with self._pose_lock:
-                if self._pose_push_source_id is not None:
-                    GLib.source_remove(self._pose_push_source_id)
-                    self._pose_push_source_id = None
-        loop = getattr(self, "_loop", None)
-        if loop is not None:
-            loop.quit()
-        bus_sender = getattr(self, "_bus_sender", None)
-        if bus_sender is not None:
-            bus_sender.remove_watch()
+        errors: list[Exception] = []
+        lifecycle_lock = getattr(self, "_media_lifecycle_lock", None)
+        if lifecycle_lock is not None:
+            with lifecycle_lock:
+                if getattr(self, "_closed", False):
+                    return
+                # Keep the loop alive and every owner reachable when the media
+                # barrier fails; a later close() can then retry safely.
+                self._stop_media()
+
+                self._remove_pose_push_source()
+                self._remove_sender_bus_watch()
+                loop = getattr(self, "_loop", None)
+                if loop is not None:
+                    loop.quit()
+                thread = getattr(self, "_thread_bus_calls", None)
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=5.0)
+                    if thread.is_alive():
+                        errors.append(
+                            RuntimeError("GStreamer media-server loop did not stop")
+                        )
+                if not errors:
+                    self._closed = True
+        else:
+            # Construction can fail before lifecycle fields exist, but the
+            # GLib loop is started first and still needs bounded cleanup.
+            self._remove_pose_push_source()
+            loop = getattr(self, "_loop", None)
+            if loop is not None:
+                loop.quit()
+            thread = getattr(self, "_thread_bus_calls", None)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=5.0)
+                if thread.is_alive():
+                    errors.append(
+                        RuntimeError("GStreamer media-server loop did not stop")
+                    )
+
+        if errors:
+            raise RuntimeError(
+                "GStreamer media-server close was incomplete: "
+                + "; ".join(str(error) for error in errors)
+            ) from errors[0]
 
     def __del__(self) -> None:
         """Destructor to ensure gstreamer resources are released."""
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            logger = getattr(self, "_logger", None)
+            if logger is not None:
+                logger.debug("GstMediaServer destructor cleanup failed", exc_info=True)
 
     def _dump_latency(self) -> None:
         query = Gst.Query.new_latency()
-        self._pipeline_sender.query(query)
+        self._require_sender().query(query)
         self._logger.info(f"Pipeline latency {query.parse_latency()}")
 
     def _configure_webrtc(self, pipeline: Gst.Pipeline) -> Gst.Element:
@@ -472,6 +568,37 @@ class GstMediaServer:
         pad: Gst.Pad,
         peer_id: str,
     ) -> None:
+        """Serialize incoming-audio setup with the media lifecycle barrier."""
+        with self._incoming_audio_lock:
+            if self._media_stopping:
+                self._logger.info(
+                    "Ignoring incoming audio for %s while media is stopping",
+                    peer_id,
+                )
+                return
+            if peer_id in self._incoming_audio:
+                self._logger.warning(
+                    "Ignoring duplicate incoming-audio pad for peer %s", peer_id
+                )
+                return
+            try:
+                self._setup_incoming_audio(webrtcbin, pad, peer_id)
+            except Exception as setup_error:
+                try:
+                    self._release_incoming_audio_locked(peer_id)
+                except Exception as cleanup_error:
+                    raise RuntimeError(
+                        f"Incoming audio setup for {peer_id} failed and cleanup "
+                        f"was incomplete: {setup_error}; {cleanup_error}"
+                    ) from setup_error
+                raise
+
+    def _setup_incoming_audio(
+        self,
+        webrtcbin: Gst.Element,
+        pad: Gst.Pad,
+        peer_id: str,
+    ) -> None:
         """Handle incoming pads from the browser for bidirectional audio.
 
         We cannot add elements to _pipeline_sender because webrtcsink manages
@@ -501,12 +628,26 @@ class GstMediaServer:
 
         self._logger.info(f"Setting up incoming audio playback for peer {peer_id}")
 
-        # Build playback pipeline element-by-element
-        self._pipeline_playback = Gst.Pipeline.new(f"audio_playback_{peer_id}")
+        # Register the pipeline immediately, before any operation can activate
+        # it or raise. Every exception path can then find and stop it.
+        playback_pipeline = Gst.Pipeline.new(f"audio_playback_{peer_id}")
+        if playback_pipeline is None:
+            raise RuntimeError(
+                f"Failed to create incoming-audio pipeline for {peer_id}"
+            )
+        info: Dict[str, Any] = {
+            "playback_pipeline": playback_pipeline,
+            "probe_id": None,
+            "pad": pad,
+            "bus": None,
+        }
+        self._incoming_audio[peer_id] = info
+        self._pipeline_playback = playback_pipeline
 
-        sender_clock = self._pipeline_sender.get_pipeline_clock()
-        self._pipeline_playback.use_clock(sender_clock)
-        self._pipeline_playback.set_start_time(Gst.CLOCK_TIME_NONE)
+        sender = self._require_sender()
+        sender_clock = sender.get_pipeline_clock()
+        playback_pipeline.use_clock(sender_clock)
+        playback_pipeline.set_start_time(Gst.CLOCK_TIME_NONE)
 
         appsrc = Gst.ElementFactory.make("appsrc", self.INCOMING_AUDIO_SRC_NAME)
         appsrc.set_property("format", Gst.Format.TIME)
@@ -529,8 +670,7 @@ class GstMediaServer:
 
         audiosink = self._build_audiosink_element()
         if audiosink is None:
-            self._logger.error("Failed to create audio sink element")
-            return
+            raise RuntimeError("Failed to create incoming-audio sink element")
         audiosink.set_property("sync", True)
 
         # Per-branch audioconvert+audioresample so the wobbler appsink's
@@ -577,7 +717,7 @@ class GstMediaServer:
             ar_wobbler,
             appsink_wobbler,
         ]:
-            self._pipeline_playback.add(elem)
+            playback_pipeline.add(elem)
         appsrc.link(rtpopusdepay)
         rtpopusdepay.link(opusdec)
         opusdec.link(tee)
@@ -598,14 +738,19 @@ class GstMediaServer:
         ac_wobbler.link(ar_wobbler)
         ar_wobbler.link(appsink_wobbler)
 
-        play_bus = self._pipeline_playback.get_bus()
+        play_bus = playback_pipeline.get_bus()
         play_bus.add_watch(
-            GLib.PRIORITY_DEFAULT, self._on_bus_message, self._pipeline_playback
+            GLib.PRIORITY_DEFAULT, self._on_bus_message, playback_pipeline
         )
+        info["bus"] = play_bus
 
-        self._pipeline_playback.set_state(Gst.State.PAUSED)
-        self._pipeline_playback.set_base_time(self._pipeline_sender.get_base_time())
-        self._pipeline_playback.set_state(Gst.State.PLAYING)
+        set_pipelines_state_and_wait(
+            [(f"incoming audio {peer_id}", playback_pipeline)], Gst.State.PAUSED
+        )
+        playback_pipeline.set_base_time(sender.get_base_time())
+        set_pipelines_state_and_wait(
+            [(f"incoming audio {peer_id}", playback_pipeline)], Gst.State.PLAYING
+        )
 
         # Pad probe: intercept every RTP buffer, forward to the separate
         # playback pipeline, then DROP so webrtcsink's pipeline is unaffected.
@@ -615,16 +760,11 @@ class GstMediaServer:
             return int(Gst.PadProbeReturn.DROP)
 
         probe_id = pad.add_probe(Gst.PadProbeType.BUFFER, _buffer_probe, None)
+        info["probe_id"] = probe_id
 
         if self._head_wobbler is not None:
             self._head_wobbler.reset()
             self._head_wobbler.start()
-
-        self._incoming_audio[peer_id] = {
-            "playback_pipeline": self._pipeline_playback,
-            "probe_id": probe_id,
-            "pad": pad,
-        }
         self._logger.info(f"Audio playback pipeline started for peer {peer_id}")
 
     def _on_playback_bus_message(
@@ -641,25 +781,67 @@ class GstMediaServer:
         return True
 
     def _cleanup_incoming_audio(self, peer_id: str) -> None:
-        """Remove the incoming-audio pad probe and playback pipeline for a peer."""
-        info = self._incoming_audio.pop(peer_id, None)
+        """Remove one peer pipeline without racing the global media barrier."""
+        with self._incoming_audio_lock:
+            try:
+                self._release_incoming_audio_locked(peer_id)
+            except Exception as exc:
+                self._logger.error(
+                    "Could not fully stop incoming audio for peer %s: %s",
+                    peer_id,
+                    exc,
+                )
+
+    def _release_incoming_audio_locked(self, peer_id: str) -> None:
+        """Verify one peer teardown while ``_incoming_audio_lock`` is held."""
+        info = self._incoming_audio.get(peer_id)
         if info is None:
             return
 
+        errors: list[Exception] = []
         pad = info.get("pad")
         probe_id = info.get("probe_id")
         if pad is not None and probe_id is not None:
-            pad.remove_probe(probe_id)
+            try:
+                pad.remove_probe(probe_id)
+                info["probe_id"] = None
+            except Exception as exc:
+                errors.append(exc)
 
         playback_pipe = info.get("playback_pipeline")
         if playback_pipe is not None:
-            playback_pipe.set_state(Gst.State.NULL)
-            # Rescue the shared echo probe so it survives for the next peer.
-            if (
-                self._webrtcechoprobe is not None
-                and self._webrtcechoprobe.get_parent() is playback_pipe
-            ):
-                playback_pipe.remove(self._webrtcechoprobe)
+            try:
+                set_pipelines_state_and_wait(
+                    [(f"incoming audio {peer_id}", playback_pipe)], Gst.State.NULL
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        if errors:
+            raise RuntimeError(
+                f"Incoming audio {peer_id} teardown failed: "
+                + "; ".join(str(error) for error in errors)
+            ) from errors[0]
+
+        if (
+            playback_pipe is not None
+            and self._webrtcechoprobe is not None
+            and self._webrtcechoprobe.get_parent() is playback_pipe
+        ):
+            playback_pipe.remove(self._webrtcechoprobe)
+        bus = info.get("bus")
+        if bus is not None:
+            bus.remove_watch()
+        self._incoming_audio.pop(peer_id, None)
+        if self._pipeline_playback is playback_pipe:
+            self._pipeline_playback = next(
+                (
+                    entry.get("playback_pipeline")
+                    for entry in self._incoming_audio.values()
+                    if entry.get("playback_pipeline") is not None
+                ),
+                None,
+            )
         self._logger.info(f"Cleaned up incoming audio for peer {peer_id}")
 
     def clear_incoming_audio(self) -> None:
@@ -1244,21 +1426,138 @@ class GstMediaServer:
         return handle_default_bus_message(self._logger, msg, pipeline)
 
     def start(self) -> None:
+        """Serialize media acquisition against a concurrent release."""
+        with self._media_lifecycle_lock:
+            self._start_media()
+
+    def _start_media(self) -> None:
         """Rebuild the pipeline from scratch and start it.
 
         Rebuilding ensures a clean state after stop() released all hardware.
         """
+        if self._closed:
+            raise RuntimeError("Cannot start a closed GStreamer media server")
+        if self._media_started:
+            return
         self._logger.debug("Starting WebRTC (rebuilding pipeline)")
-        self._build_pipeline()
-        self._pipeline_sender.set_state(Gst.State.PLAYING)
+        with self._incoming_audio_lock:
+            self._media_stopping = True
+        if self._pipeline_sender is not None and not self._sender_ready:
+            set_pipelines_state_and_wait(
+                [("partial media sender", self._pipeline_sender)], Gst.State.NULL
+            )
+            self._remove_sender_bus_watch()
+            self._pipeline_sender = None
+            self._webrtcechoprobe = None
+            self._aec_enabled = False
+        if self._pipeline_sender is None:
+            self._build_pipeline()
+        sender = self._require_sender()
+        try:
+            set_pipelines_state_and_wait([("media sender", sender)], Gst.State.PLAYING)
+        except Exception as start_error:
+            try:
+                set_pipelines_state_and_wait(
+                    [("failed media sender", sender)], Gst.State.NULL
+                )
+            except Exception as cleanup_error:
+                raise RuntimeError(
+                    "Media sender start and cleanup both failed: "
+                    f"{start_error}; {cleanup_error}"
+                ) from start_error
+            self._remove_sender_bus_watch()
+            self._pipeline_sender = None
+            self._sender_ready = False
+            self._webrtcechoprobe = None
+            self._aec_enabled = False
+            raise
+        self._media_started = True
+        with self._incoming_audio_lock:
+            self._media_stopping = False
         GLib.timeout_add_seconds(5, self._dump_latency)
 
     def stop(self) -> None:
-        """Stop the pipeline and release all hardware (camera, audio)."""
+        """Serialize media release against a concurrent acquisition."""
+        with self._media_lifecycle_lock:
+            self._stop_media()
+
+    def _stop_media(self) -> None:
+        """Stop and verify every camera/audio pipeline as one bounded barrier."""
         self._logger.debug("Stopping WebRTC")
-        self._pipeline_sender.set_state(Gst.State.NULL)
+        with self._incoming_audio_lock:
+            self._media_stopping = True
+            incoming_audio = dict(self._incoming_audio)
+
+        errors: list[Exception] = []
+        for info in incoming_audio.values():
+            pad = info.get("pad")
+            probe_id = info.get("probe_id")
+            if pad is not None and probe_id is not None:
+                try:
+                    pad.remove_probe(probe_id)
+                    info["probe_id"] = None
+                except Exception as exc:
+                    errors.append(exc)
+
+        pipelines: list[tuple[str, object]] = []
+        if self._pipeline_sender is not None:
+            pipelines.append(("media sender", self._pipeline_sender))
+        pipelines.extend(
+            (f"incoming audio {peer_id}", info["playback_pipeline"])
+            for peer_id, info in incoming_audio.items()
+            if info.get("playback_pipeline") is not None
+        )
+        if self._playbin is not None:
+            pipelines.append(("sound playback", self._playbin))
+
+        try:
+            set_pipelines_state_and_wait(pipelines, Gst.State.NULL)
+        except Exception as exc:
+            errors.append(exc)
+
+        if self._head_wobbler is not None:
+            try:
+                self._head_wobbler.stop()
+            except Exception as exc:
+                errors.append(exc)
+
+        if errors:
+            raise RuntimeError(
+                "GStreamer media shutdown was incomplete: "
+                + "; ".join(str(error) for error in errors)
+            ) from errors[0]
+
+        if self._webrtcechoprobe is not None:
+            parent = self._webrtcechoprobe.get_parent()
+            if parent is not None and any(
+                info.get("playback_pipeline") is parent
+                for info in incoming_audio.values()
+            ):
+                parent.remove(self._webrtcechoprobe)
+        with self._incoming_audio_lock:
+            for info in incoming_audio.values():
+                bus = info.get("bus")
+                if bus is not None:
+                    bus.remove_watch()
+            self._incoming_audio.clear()
+            self._pipeline_playback = None
+        self._remove_sender_bus_watch()
+        self._pipeline_sender = None
+        self._sender_ready = False
+        self._playbin = None
+        self._webrtcechoprobe = None
+        self._aec_enabled = False
+        self._media_started = False
 
     def play_sound(self, sound_file: str) -> None:
+        """Play a daemon sound unless media release has already begun."""
+        with self._media_lifecycle_lock:
+            if self._media_stopping:
+                self._logger.info("Ignoring sound playback while media is released")
+                return
+            self._play_sound(sound_file)
+
+    def _play_sound(self, sound_file: str) -> None:
         """Play a sound file on the robot's speaker.
 
         Uses GStreamer's playbin element with a platform-aware audio sink.
@@ -1281,12 +1580,17 @@ class GstMediaServer:
             file_path = sound_file
 
         if self._playbin is not None:
-            self._playbin.set_state(Gst.State.NULL)
+            set_pipelines_state_and_wait(
+                [("previous sound playback", self._playbin)], Gst.State.NULL
+            )
 
         playbin = Gst.ElementFactory.make("playbin", "player")
         if not playbin:
             self._logger.error("Failed to create playbin element")
             return
+        # Publish ownership before configuration can raise. A failed cleanup
+        # remains visible to stop(), rather than becoming an orphaned sink.
+        self._playbin = playbin
 
         # Build file URI
         if os.name == "nt":
@@ -1305,7 +1609,6 @@ class GstMediaServer:
             self._head_wobbler.reset()
             self._head_wobbler.start()
 
-        self._playbin = playbin
         playbin.set_state(Gst.State.PLAYING)
 
     def stop_sound(self) -> None:
@@ -1313,9 +1616,12 @@ class GstMediaServer:
 
         If no sound is currently playing this is a no-op.
         """
-        if self._playbin is not None:
-            self._playbin.set_state(Gst.State.NULL)
-            self._playbin = None
+        with self._media_lifecycle_lock:
+            if self._playbin is not None:
+                set_pipelines_state_and_wait(
+                    [("sound playback", self._playbin)], Gst.State.NULL
+                )
+                self._playbin = None
 
     def _build_audiosink_element(self) -> Optional[Gst.Element]:
         """Build a platform-aware audio sink GStreamer element.
